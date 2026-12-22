@@ -34,13 +34,6 @@ def banco_isolado(tmp_path, monkeypatch):
 
 def construir_agentes(mock_por_agente: dict[str, Any]):
     """Monta concierge + 3 especialistas com os modelos mockados."""
-    concierge = LlmAgent(
-        name="concierge_agent",
-        model=mock_por_agente["concierge_agent"],
-        instruction="triagem",
-        tools=[],
-        mode="chat",
-    )
     reservas = LlmAgent(
         name="reservas_agent",
         model=mock_por_agente["reservas_agent"],
@@ -71,7 +64,14 @@ def construir_agentes(mock_por_agente: dict[str, Any]):
         disallow_transfer_to_parent=False,
         rerun_on_resume=True,
     )
-    concierge.sub_agents = [reservas, visitantes, regulamento]
+    concierge = LlmAgent(
+        name="concierge_agent",
+        model=mock_por_agente["concierge_agent"],
+        instruction="triagem",
+        tools=[],
+        mode="chat",
+        sub_agents=[reservas, visitantes, regulamento],
+    )
     return concierge
 
 

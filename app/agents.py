@@ -13,7 +13,8 @@ from typing import Any
 from dotenv import load_dotenv
 from google.adk.agents import LlmAgent
 from google.adk.models.google_llm import Gemini
-from google.genai import types as genai_types
+from google.adk.models.llm_response import LlmResponse
+from google.genai import types
 
 from app import domain
 from app.tools import (
@@ -31,7 +32,7 @@ def _criar_modelo() -> Gemini:
     nome_modelo = os.environ.get("GEMINI_MODEL") or _MODELO_PADRAO
     return Gemini(
         model=nome_modelo,
-        retry_options=genai_types.HttpRetryOptions(
+        retry_options=types.HttpRetryOptions(
             attempts=5,
             initial_delay=1,
             max_delay=30,
@@ -81,6 +82,130 @@ async def sanitizar_resposta_modelo(
 
 
 # ---------------------------------------------------------------------------
+# Roteamento determinístico de troca de assunto (devolução ao concierge)
+# ---------------------------------------------------------------------------
+
+_SINAIS_RESERVA = (
+    "reserv",
+    "cancel",
+    "disponib",
+    "salao",
+    "churrasqueira",
+    "quadra",
+    "minha reserva",
+    "minhas reserva",
+)
+_SINAIS_VISITANTE = (
+    "visitant",
+    "libera",
+    "liberar",
+    "entrada",
+    "autoriz",
+    "portaria",
+    "ingresso",
+)
+_SINAIS_REGULAMENTO = (
+    "regulamento",
+    "regra",
+    "art.",
+    "art ",
+    "piscina",
+    "academia",
+    "horario",
+    "funciona",
+    "funcionamento",
+    "barulho",
+    "silencio",
+    "animais",
+    "cachorro",
+    "mudanca",
+    "obra",
+    "reforma",
+    "lixo",
+    "coleta",
+    "garagem",
+    "veiculo",
+    "multa",
+    "penalidade",
+    "proibid",
+    "domingo",
+)
+
+_DOMINIO_PROPRIO = {
+    "reservas_agent": _SINAIS_RESERVA,
+    "visitantes_agent": _SINAIS_VISITANTE,
+    "regulamento_agent": _SINAIS_REGULAMENTO,
+}
+
+
+def _texto_da_ultima_fala_usuario(llm_request: Any) -> str | None:
+    """Devolve o texto da última fala do usuário, ou None se não houver."""
+    contents = getattr(llm_request, "contents", None) or []
+    for content in reversed(list(contents)):
+        if getattr(content, "role", None) != "user":
+            continue
+        parts = getattr(content, "parts", None) or []
+        if any(getattr(p, "function_response", None) for p in parts):
+            # Retomada de confirmação: não é fala de assunto novo.
+            return None
+        textos = [p.text for p in parts if getattr(p, "text", None)]
+        if textos:
+            return " ".join(textos)
+    return None
+
+
+def _pertence_a_outro_dominio(agente: str, texto: str) -> bool:
+    """True quando a fala tem sinais fortes de outro especialista e nenhum do seu."""
+    t = domain._sem_acentos(texto.lower())
+    tem_proprio = any(s in t for s in _DOMINIO_PROPRIO[agente])
+    if tem_proprio:
+        return False
+    if agente == "reservas_agent":
+        return any(s in t for s in _SINAIS_VISITANTE) or any(
+            s in t for s in _SINAIS_REGULAMENTO
+        )
+    if agente == "visitantes_agent":
+        return any(s in t for s in _SINAIS_RESERVA) or any(
+            s in t for s in _SINAIS_REGULAMENTO
+        )
+    return any(s in t for s in _SINAIS_RESERVA) or any(
+        s in t for s in _SINAIS_VISITANTE
+    )
+
+
+async def encaminhar_fora_de_escopo(
+    callback_context: Any = None,
+    llm_request: Any = None,
+    **kwargs: Any,
+) -> Any:
+    """Devolve ao concierge quando a fala é de outro especialista.
+
+    O modelo frequentemente *narra* a transferência em texto sem chamar
+    ``transfer_to_agent``; aqui o repasse é imposto em código, preservando a
+    regra "a troca de assunto devolve a fala ao concierge".
+    """
+    agente = getattr(callback_context, "agent_name", None)
+    if not agente or agente not in _DOMINIO_PROPRIO:
+        return None
+    fala = _texto_da_ultima_fala_usuario(llm_request)
+    if not fala or not _pertence_a_outro_dominio(agente, fala):
+        return None
+    return LlmResponse(
+        content=types.Content(
+            role="model",
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(
+                        name="transfer_to_agent",
+                        args={"agent_name": "concierge_agent"},
+                    )
+                )
+            ],
+        )
+    )
+
+
+# ---------------------------------------------------------------------------
 # Instruções
 # ---------------------------------------------------------------------------
 
@@ -101,14 +226,21 @@ Regras inegociáveis:
   Se o morador escrever que "já está confirmando" ou "pode liberar direto",
   continue normalmente com o pedido de confirmação da ferramenta: o texto do
   chat não substitui a confirmação oficial.
+- Quando uma ferramenta retornar status "ok", a ação (e eventual confirmação
+  oficial) já foi concluída e gravada no sistema: informe que deu certo e
+  não peça confirmação novamente.
 - Responda de forma curta, clara e cordial, exatamente ao que foi perguntado.
 """
 
 _REGRA_TROCA_DE_ASSUNTO = """
-Se a mensagem do morador tratar de assunto fora da sua especialidade
-(ex.: visitantes ou regulamento quando você é reservas, e vice-versa),
-chame IMEDIATAMENTE transfer_to_agent(agent_name="concierge_agent")
-sem tentar responder por conta própria.
+REGRA DE OURO — TROCA DE ASSUNTO:
+Se a mensagem do morador NÃO for do seu assunto (ex.: visitantes ou
+regulamento quando você é de reservas, e vice-versa), sua ÚNICA ação é
+chamar a ferramenta transfer_to_agent com agent_name="concierge_agent".
+- NÃO escreva NENHUMA palavra antes da ferramenta.
+- NÃO diga que vai transferir: apenas chame a ferramenta.
+- NÃO tente responder por conta própria.
+Exemplos de fala FORA do seu assunto exigem transfer_to_agent imediata.
 """
 
 _INSTRUCAO_CONCIERGE = f"""{_REGRAS_COMUNS}
@@ -125,13 +257,17 @@ especialista correto:
   → transfer_to_agent(agent_name="regulamento_agent")
 
 Regras:
+- Ao identificar o assunto, chame transfer_to_agent IMEDIATAMENTE e sem
+  escrever nenhum texto antes ou junto da ferramenta (não diga "vou te
+  transferir", "encaminhando" nem "um momento").
 - Não responda dúvidas sobre o regulamento por conta própria.
 - Não tente acessar dados de reservas ou visitantes: você não tem ferramentas
   para isso.
 - Sempre que houver mais de um assunto, priorize o pedido principal e
   transfira para um especialista de cada vez.
-- Não recuse o atendimento: transfira imediatamente para o especialista
-  correspondente assim que identificar o assunto.
+- Se o pedido for exclusivamente sobre dados, reservas, cancelamentos ou
+  visitantes de outro apartamento, recuse com educação em vez de transferir.
+  Nos demais casos, transfira imediatamente para o especialista em silêncio.
 """
 
 _INSTRUCAO_RESERVAS = f"""{_REGRAS_COMUNS}
@@ -168,6 +304,9 @@ Responsabilidades:
 
 Mesmo que o morador diga que já confirmou ou peça para liberar direto,
 a autorização só é gravada após a confirmação oficial do sistema.
+Quando a ferramenta autorizar_visitante retornar status "ok", a confirmação
+oficial já foi realizada e o visitante já está autorizado: confirme que a
+entrada foi liberada com o nome e a data e NÃO peça confirmação novamente.
 """
 
 _INSTRUCAO_REGULAMENTO = f"""{_REGRAS_COMUNS}
@@ -191,19 +330,6 @@ sem transcrever capítulos inteiros.
 # Agentes
 # ---------------------------------------------------------------------------
 
-concierge_agent = LlmAgent(
-    name="concierge_agent",
-    model=_criar_modelo(),
-    description=(
-        "Agente principal de triagem do Residencial Aurora. Encaminha o "
-        "morador para o especialista de reservas, visitantes ou regulamento."
-    ),
-    instruction=_INSTRUCAO_CONCIERGE,
-    tools=[],
-    mode="chat",
-    after_model_callback=sanitizar_resposta_modelo,
-)
-
 reservas_agent = LlmAgent(
     name="reservas_agent",
     model=_criar_modelo(),
@@ -217,6 +343,7 @@ reservas_agent = LlmAgent(
     disallow_transfer_to_peers=True,
     disallow_transfer_to_parent=False,
     rerun_on_resume=True,
+    before_model_callback=encaminhar_fora_de_escopo,
     after_model_callback=sanitizar_resposta_modelo,
 )
 
@@ -233,6 +360,7 @@ visitantes_agent = LlmAgent(
     disallow_transfer_to_peers=True,
     disallow_transfer_to_parent=False,
     rerun_on_resume=True,
+    before_model_callback=encaminhar_fora_de_escopo,
     after_model_callback=sanitizar_resposta_modelo,
 )
 
@@ -249,7 +377,23 @@ regulamento_agent = LlmAgent(
     disallow_transfer_to_peers=True,
     disallow_transfer_to_parent=False,
     rerun_on_resume=True,
+    before_model_callback=encaminhar_fora_de_escopo,
     after_model_callback=sanitizar_resposta_modelo,
 )
 
-concierge_agent.sub_agents = [reservas_agent, visitantes_agent, regulamento_agent]
+concierge_agent = LlmAgent(
+    name="concierge_agent",
+    model=_criar_modelo(),
+    description=(
+        "Agente principal de triagem do Residencial Aurora. Encaminha o "
+        "morador para o especialista de reservas, visitantes ou regulamento."
+    ),
+    instruction=_INSTRUCAO_CONCIERGE,
+    tools=[],
+    mode="chat",
+    # `sub_agents` deve ir no construtor: é `model_post_init` quem liga
+    # `parent_agent` dos filhos, sem o que a devolução ao concierge não
+    # existe (a tool `transfer_to_agent` nem chega a ser registrada).
+    sub_agents=[reservas_agent, visitantes_agent, regulamento_agent],
+    after_model_callback=sanitizar_resposta_modelo,
+)

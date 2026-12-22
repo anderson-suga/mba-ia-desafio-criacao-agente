@@ -30,6 +30,8 @@ concierge_agent  (agente principal — triagem, tools=[])
 
 **Por que essa topologia.** O agente principal fica enxuto de propósito: sem tools de negócio e sem o texto do regulamento nas instruções, ele só tria. Cada especialista é um `LlmAgent` subordinado acionado por `transfer_to_agent`, o que mantém as chamadas de tool auditáveis em `GET /sessoes/{id}/eventos` — exigência da verificação do fluxo. Os especialistas têm `disallow_transfer_to_peers=True` (bloqueia handoff lateral e ciclos) e `disallow_transfer_to_parent=False` (permite devolver a fala ao concierge quando o morador muda de assunto na mesma sessão). Todos rodam com `mode="chat"` e `rerun_on_resume=True` (ver Garantia 1).
 
+**Mudança de assunto na mesma sessão.** Quando o morador troca de assunto, a mensagem chega ao especialista do turno anterior. Além do prompt exigir a devolução imediata, `before_model_callback=encaminhar_fora_de_escopo` (`app/agents.py`) impõe a troca em código: se a fala tem sinais fortes de outro domínio e nenhum do seu, o callback emite `transfer_to_agent(agent_name="concierge_agent")` sem depender de o modelo lembrar de chamar a ferramenta. Os especialistas só têm essa ferramenta porque `sub_agents` é passado no construtor do concierge (é `model_post_init` quem liga `parent_agent`).
+
 ### Camadas
 
 | Camada | Arquivos | Papel |
@@ -60,7 +62,7 @@ Todas as cinco garantias são impostas em código e no banco. O modelo pode tent
 
 **Onde está no código:**
 
-- `app/tools.py` — `FunctionTool(reservar_area, require_confirmation=precisa_confirmacao)` (linha 229): o predicado `precisa_confirmacao` (linha 103) normaliza a área e retorna `True` somente se `taxa > 0`. Áreas sem taxa (quadra) saem direto; áreas pagas sempre pedem confirmação. `autorizar_visitante` é envolvida por `FunctionTool(..., require_confirmation=True)` (linha 234).
+- `app/tools.py` — `FunctionTool(reservar_area, require_confirmation=precisa_confirmacao)` (linha 228): o predicado `precisa_confirmacao` (linha 103) normaliza a área e retorna `True` somente se `taxa > 0`. Áreas sem taxa (quadra) saem direto; áreas pagas sempre pedem confirmação. `autorizar_visitante` é envolvida por `FunctionTool(..., require_confirmation=True)` (linha 233).
 - `app/tools.py` — contrato de duas fases: o corpo de `reservar_area` (linha 56) e de `autorizar_visitante` (linha 145) checa `tool_context.tool_confirmation.confirmed` antes de gravar e usa `tool_context.function_call_id` como `id_confirmacao` (idempotência).
 - `app/adk_runtime.py` — `responder_confirmacao` (linha 227) só executa após o claim atômico `PENDING → PROCESSING` (`claim_confirmacao` em `app/domain.py`); id inexistente, já respondido ou de outra sessão recebe `409` sem tocar no `Runner`. A retomada injeta `FunctionResponse(id=<function_call.id de adk_request_confirmation>, name="adk_request_confirmation", response={"confirmed": bool})`.
 - `app/db.py` — coluna `id_confirmacao TEXT UNIQUE` em `reservas` e `visitantes`: mesmo que o ADK reexecute a tool (*at-least-once*), o efeito gravado é único.
@@ -74,7 +76,7 @@ Todas as cinco garantias são impostas em código e no banco. O modelo pode tent
 - `app/main.py` — `POST /sessoes` fixa o apartamento na criação e o registra em `sessoes`; `app/adk_runtime.py` grava `{"apartamento": ...}` no `state` da sessão.
 - `app/tools.py` — **nenhuma tool aceita `apartamento` como parâmetro**. Todas extraem de `tool_context.state["apartamento"]` (`_apartamento_da_sessao`, linha 19). `cancelar_reserva` (linha 121) opera por `(area, data)` do apartamento da sessão e não aceita código arbitrário.
 - `app/domain.py` — `verificar_disponibilidade` retorna estritamente `{"livre": bool, "taxa": number}`; `cancelar_reserva` filtra `WHERE apartamento = ?`.
-- `app/domain.py` — `sanitizar_texto` (linha 891) + `after_model_callback` em `app/agents.py` (linha 48) + `ConversaResponse.resposta` em `app/adk_runtime.py` (linha 179): remove códigos `RSV-*` alheios (allowlist sem filtro de status), números de apartamentos de terceiros como token isolado e nomes de terceiros.
+- `app/domain.py` — `sanitizar_texto` (linha 891) + `after_model_callback` em `app/agents.py` (linha 49) + `_montar_resposta` em `app/adk_runtime.py` (linha 175, sanitização na linha 179; schema `ConversaResponse` em `app/main.py`, linha 62): remove códigos `RSV-*` alheios (allowlist sem filtro de status), números de apartamentos de terceiros como token isolado e nomes de terceiros.
 
 **Por que não depende do modelo:** o apartamento vem do `state` da sessão, criado uma única vez pela API; as queries SQL filtram por ele; o sanitizador de saída atua em duas camadas sobre o texto do modelo.
 
@@ -93,7 +95,7 @@ Todas as cinco garantias são impostas em código e no banco. O modelo pode tent
 
 **Onde está no código:**
 
-- `app/agents.py` — o `concierge_agent` (linha 194) tem `tools=[]` e **nenhum trecho do regulamento** nas instruções; apenas a regra de transferir dúvidas ao especialista.
+- `app/agents.py` — o `concierge_agent` (linha 384) tem `tools=[]` e **nenhum trecho do regulamento** nas instruções; apenas a regra de transferir dúvidas ao especialista.
 - `app/domain.py` — `RegulamentoService` (linha 735) segmenta `dados/regulamento.md` por capítulos e artigos (regex `r"^\*\*Art\.\s*(\d+)[º°.]\*\*"` cobre os formatos `Art. 1º` e `Art. 10.`) e devolve **o artigo** pertinente, com teto de 2.500 caracteres.
 - `app/tools.py` — `consultar_regulamento(pergunta)` (linha 193) faz busca lexical local (sem embeddings remotos) e nunca devolve o arquivo inteiro nem capítulos de outros assuntos.
 
